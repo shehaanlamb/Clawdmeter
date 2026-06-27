@@ -11,6 +11,7 @@ import calendar
 import datetime
 import getpass
 import json
+import logging
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import httpx
@@ -55,8 +57,37 @@ API_BODY = {
 }
 
 
+# The daemon owns its own size-bounded log so an always-on install can't grow
+# an unbounded file (the launchd StandardOut/StandardErrorPath are pointed at
+# /dev/null by install-mac.sh). ~2 MB x 3 backups caps total at ~8 MB. A
+# StreamHandler keeps stdout working for foreground/interactive runs (e.g. the
+# installer's permission-priming scan).
+LOG_FILE = Path.home() / "Library" / "Logs" / "claude-usage-daemon.log"
+
+
+def _build_logger() -> logging.Logger:
+    lg = logging.getLogger("clawdmeter")
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    fmt = logging.Formatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S")
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(LOG_FILE, maxBytes=2_000_000, backupCount=3)
+        fh.setFormatter(fmt)
+        lg.addHandler(fh)
+    except OSError:
+        pass  # fall back to stdout-only if the log dir isn't writable
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    lg.addHandler(sh)
+    return lg
+
+
+_logger = _build_logger()
+
+
 def log(msg: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    _logger.info(msg)
 
 
 def _extract_access_token(blob: str) -> str | None:
@@ -259,14 +290,22 @@ async def discover_target(skip_addr: str | None = None):
     A freshly scanned address is cached here (the only place it's saved).
     """
     if sys.platform == "darwin":
-        dev = await retrieve_connected_macos(skip_addr=skip_addr)
-        if dev is not None:
+        try:
+            dev = await retrieve_connected_macos(skip_addr=skip_addr)
+            if dev is not None:
+                return dev
+            log(f"Not held by OS; scanning for '{DEVICE_NAME}' ({SCAN_TIMEOUT}s)...")
+            dev = await BleakScanner.find_device_by_name(DEVICE_NAME, timeout=SCAN_TIMEOUT)
+            if dev:
+                log(f"Found: {dev.address}")
             return dev
-        log(f"Not held by OS; scanning for '{DEVICE_NAME}' ({SCAN_TIMEOUT}s)...")
-        dev = await BleakScanner.find_device_by_name(DEVICE_NAME, timeout=SCAN_TIMEOUT)
-        if dev:
-            log(f"Found: {dev.address}")
-        return dev
+        except Exception as exc:
+            # Bluetooth off, adapter wedged, or a CoreBluetooth backend error:
+            # treat as "no device this cycle" so the caller backs off instead of
+            # letting the exception crash the process — which under launchd
+            # KeepAlive would become a ~10s restart storm.
+            log(f"Discovery error ({exc!r}); will retry")
+            return None
 
     address = load_cached_address()
     if not address:
@@ -673,36 +712,49 @@ async def main() -> None:
     backoff = 1
     skip_addr: str | None = None  # macOS: a peripheral to skip for one cycle
     while not stop_event.is_set():
-        # Apply any pending skip exactly once, then clear it so the next
-        # cycle re-tries retrieveConnected (the device may have recovered).
-        target = await discover_target(skip_addr=skip_addr)
-        skip_addr = None
-        if not target:
-            log(f"Device not found, retrying in {backoff}s...")
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
-            except asyncio.TimeoutError:
-                pass
-            backoff = min(backoff * 2, 60)
-            continue
+        try:
+            # Apply any pending skip exactly once, then clear it so the next
+            # cycle re-tries retrieveConnected (the device may have recovered).
+            target = await discover_target(skip_addr=skip_addr)
+            skip_addr = None
+            if not target:
+                log(f"Device not found, retrying in {backoff}s...")
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                except asyncio.TimeoutError:
+                    pass
+                backoff = min(backoff * 2, 60)
+                continue
 
-        addr = target if isinstance(target, str) else target.address
-        ok = await connect_and_run(target, stop_event)
-        if not ok:
-            if sys.platform == "darwin":
-                # No string cache to drop; instead skip this stale handle on
-                # the next retrieveConnected so the scan fallback is reachable.
-                skip_addr = addr
+            addr = target if isinstance(target, str) else target.address
+            ok = await connect_and_run(target, stop_event)
+            if not ok:
+                if sys.platform == "darwin":
+                    # No string cache to drop; instead skip this stale handle on
+                    # the next retrieveConnected so the scan fallback is reachable.
+                    skip_addr = addr
+                else:
+                    log("Invalidating cached address")
+                    SAVED_ADDR_FILE.unlink(missing_ok=True)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                except asyncio.TimeoutError:
+                    pass
+                backoff = min(backoff * 2, 60)
             else:
-                log("Invalidating cached address")
-                SAVED_ADDR_FILE.unlink(missing_ok=True)
+                backoff = 1
+        except asyncio.CancelledError:
+            raise  # clean shutdown — never swallow cancellation
+        except Exception as exc:
+            # Backstop: an unmodeled exception from discovery/connect/poll must
+            # not kill the process (launchd KeepAlive would restart-storm every
+            # ThrottleInterval). Log, back off, keep looping.
+            log(f"Unexpected error in main loop ({exc!r}); retrying in {backoff}s")
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=backoff)
             except asyncio.TimeoutError:
                 pass
             backoff = min(backoff * 2, 60)
-        else:
-            backoff = 1
 
 
 if __name__ == "__main__":

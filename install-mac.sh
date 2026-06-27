@@ -10,8 +10,12 @@ PLIST_DST="$HOME/Library/LaunchAgents/$SERVICE_LABEL.plist"
 VENV_DIR="$SCRIPT_DIR/daemon/.venv"
 DAEMON_PY="$SCRIPT_DIR/daemon/claude_usage_daemon.py"
 LOG_DIR="$HOME/Library/Logs"
-LOG_OUT="$LOG_DIR/claude-usage-daemon.out.log"
-LOG_ERR="$LOG_DIR/claude-usage-daemon.err.log"
+# The daemon writes its own size-bounded, rotated log at
+# $LOG_DIR/claude-usage-daemon.log (RotatingFileHandler), so launchd's raw
+# stdout/stderr go to /dev/null to avoid an unbounded append-only file.
+LOG_FILE="$LOG_DIR/claude-usage-daemon.log"
+LOG_OUT="/dev/null"
+LOG_ERR="/dev/null"
 
 echo "=== Clawdmeter macOS install ==="
 echo ""
@@ -139,6 +143,6 @@ echo "  4. The daemon will discover it within ~30 s and start polling."
 echo ""
 echo "Useful commands:"
 echo "  launchctl list | grep claude-usage     # check it's running"
-echo "  tail -F $LOG_OUT                       # live logs"
+echo "  tail -F $LOG_FILE   # live logs (rotated)"
 echo "  launchctl unload $PLIST_DST            # stop"
 echo "  launchctl load -w $PLIST_DST           # start"

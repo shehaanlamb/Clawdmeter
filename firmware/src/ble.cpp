@@ -61,8 +61,14 @@ static NimBLECharacteristic* tx_char = nullptr;
 static NimBLECharacteristic* rx_char = nullptr;
 static NimBLECharacteristic* req_char = nullptr;
 
-static ble_state_t state = BLE_STATE_INIT;
-static bool need_advertise = false;
+// volatile: both are written from the NimBLE host task (ServerCallbacks
+// onConnect/onDisconnect) and read/cleared from the Arduino loop
+// (ble_tick / ble_get_state). Without volatile a cached or reordered write to
+// need_advertise can be dropped, leaving the device silently non-advertising
+// after a disconnect — unreachable until a power cycle. Matches the existing
+// treatment of data_ready / has_received_data just below.
+static volatile ble_state_t state = BLE_STATE_INIT;
+static volatile bool need_advertise = false;
 static char rx_buf[BLE_BUF_SIZE];
 static volatile bool data_ready = false;
 static volatile bool has_received_data = false;
